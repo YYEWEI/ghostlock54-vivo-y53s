@@ -1,3 +1,8 @@
 *.o
-ghostlock54
 *.log.tmp
+*.pyc
+__pycache__/
+# 保留 release/ 与 su/ 下的成品二进制（开源交付物）
+!release/*.ko
+!su/su
+!su/sud
