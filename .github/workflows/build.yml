@@ -1,0 +1,58 @@
+name: Build su and publish Release
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install aarch64 musl cross toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-aarch64-linux-gnu
+          # prefer real musl cross compiler if available
+          if command -v aarch64-linux-musl-gcc >/dev/null 2>&1; then
+            echo "CC=aarch64-linux-musl-gcc" >> $GITHUB_ENV
+          else
+            echo "CC=aarch64-linux-gnu-gcc" >> $GITHUB_ENV
+          fi
+
+      - name: Build su / sud (static)
+        working-directory: su
+        run: |
+          make CC="$CC" CFLAGS="-O2 -static" clean all
+          file su sud || true
+          sha256sum su sud
+
+      - name: Package artifacts
+        run: |
+          mkdir -p out
+          cp su/su su/sud out/
+          cp release/ghostlock54 release/kernelsu.ko release/kernelsu.stripped.ko out/
+          cp README.md LICENSE out/
+          ( cd out && zip -r ../glc-artifacts.zip . )
+          sha256sum glc-artifacts.zip
+
+      - name: Publish Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: "glc ${{ github.ref_name }} — Y53s temp root + Unix-socket su"
+          body_path: README.md
+          files: |
+            out/su
+            out/sud
+            out/ghostlock54
+            out/kernelsu.ko
+            out/kernelsu.stripped.ko
+            glc-artifacts.zip
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
