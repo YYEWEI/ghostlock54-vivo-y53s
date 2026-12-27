@@ -16,7 +16,7 @@
 | 6 | step 20 安装直接 sys_call_table hooks | ✅ | nova12：`patch syscall 221/281/79/48/147` + `direct syscall-table hooks installed` |
 | 7 | init 走完 step 21~26、返回 `KSUINIT: 99 init done` | ⏳ | nova12 在 step20 后内核重启；修复版 nova13 已部署，待 Termux 实跑 |
 | 8 | 重启 SukiSU Nova，zygote setresuid hook 安装 `ksu_driver` fd | ⏳ | 需第 7 步完成后才能验证；预期日志 `ksu fd installed`、`Crowning manager: uid=10588` |
-| 9 | Aisupass GhostLock Y53s profile（HOCON，带注释） | ✅ | 已写并做结构/数值校验；路径见下 |
+| 9 | Aisupass GhostLock Y53s profile（HOCON，带注释） | ✅ | 已写并做结构/数值校验；路由按本机 5.4 `rt_mutex_waiter` 布局修正为 `compact_waiter=1` + `waiter_shift=3`；见 `AISUPASS-PROFILE-Y53S.md` 3.5 |
 | 10 | Aisupass app 内 W1→W2→W3 真机跑通 | ❌/待验证 | app 1.0.1 内置 payload 以 5.10+/6.x 为基线；且预检需要 ADB shell uid 2000 + Seccomp 0 |
 
 ## nova10 ~ nova13 版本记录
@@ -71,3 +71,10 @@
 6. **step21 patch_vendor_root_check 是 OPPO ColorOS 专用**（`oplus_root_check_succ` / `oplus_invoke_syscall`），vivo 不应执行 → lite 跳过。
 7. **监控日志要即时 fsync**：否则硬重启会丢最后几行，误判卡点。
 8. **task_struct/cred 有 `__randomize_layout`**：不能从其他 5.4 构建的源码推算字段偏移，必须从设备 vmlinux 反汇编逐字段确认。
+
+## 补充（19:55）：Aisupass profile 路由修正
+
+- 通过设备反汇编确认 Y53s 5.4 的 `rt_mutex_waiter` 为老布局：tree_entry@0x00、pi_tree_entry@0x18、task@0x30、lock@0x38、prio@0x40、deadline@0x48（无 wake_state/ww_ctx）。
+- Aisupass select 路由 non-compact 分支按 6.6 布局写 task@0x50，与本机不符；compact 分支的 task@0x30/lock@0x38 对齐，因此 profile 改为 `route { select_stack { compact_waiter = 1; waiter_shift = 3 } }`。
+- `waiter_shift=3` 来自本机栈帧：futex stale waiter = P-0x238；pselect stack_fds = P-0x260；差 0x28 = 5 long；路由 compact 表从 word2 对应 waiter+0x00 → waiter 基址=stack_fds+0x10+8*shift，解得 shift=3。
+- 已知残余偏差：compact 分支在 0x40 写 (prio<<32|3)，本机读成 prio=3（非 140）；5.4 无 wake_state，W1/W2 是否因此失败需真机日志。

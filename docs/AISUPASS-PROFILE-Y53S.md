@@ -15,9 +15,10 @@
 Aisupass 自带的 `kernel_profiles/ghostlock/` 只有 5.10/5.15/6.1/6.6/6.12，但 schema 本身允许 `kernel_major = 5`，且 5.10 的 Sony 已验证 profile 与 Y53s 同为 Qualcomm、5.x、39-bit VA：
 
 - 默认 `kernel_phys_load = 0xA8000000`、`kernel_phys_offset = 0x80000000`（app `target.h` 的 P0 默认；Sony 5.10 profile 也显式写相同值）。
-- `route { select_stack { waiter_shift = -2 } }`（Sony 5.10 已验证值；Y53s 需真机复核）。
+- 路由不用 Sony 5.10 的 `waiter_shift = -2`（那是 5.10 的栈布局）；Y53s 5.4 经本机反汇编推导为 `route { select_stack { compact_waiter = 1; waiter_shift = 3 } }`（推导见 3.5）。
 - `kernelsnitch.collisions = 4`（Sony 5.10 值）。
 - `cred` 采用“5 个 cap 集 + 3 个引用指针（user/user_ns/group_info），security 保持 NULL”的上游 5.10 策略；5.10 profile 注释明确写 `(security stays NULL)`，说明上游已验证该策略在 5.x 上可用（由 payload 的 W2 写入流程决定，不是本 profile 遗漏）。
+- 注意：Aisupass 1.0.1 的 select 路由 non-compact 分支按 6.6 `rt_mutex_waiter` 布局（task@0x50）写字段，而本机 5.4 的 task@0x30，所以必须切到 compact 分支（见 3.5）。
 - `offset.*` 均为相对 `_text` 的偏移；app 的 `data_alias()` 用 `image - KIMAGE_TEXT_BASE` 抵消编译期基址差异，因此从 `_text = 0xffffffc010080000` 反推的偏移可直接填入。
 
 ## 3. 设备实测字段（逐项证据）
@@ -85,10 +86,41 @@ app 的 `data_alias()` 源码（shipped lib 反汇编同样确认）先做 `imag
 |---|---|---|
 | kernel_phys_load | 2818572288 (0xA8000000) | P0 默认；Qualcomm 5.10 Sony 模板同值；**待 root 后 /proc/iomem 复核** |
 | kernel_phys_offset | 2147483648 (0x80000000) | DRAM 基址 / PHYS_OFFSET；P0 默认 |
-| route | select_stack, waiter_shift = -2 | Sony 5.10 已验证模板；Y53s pselect 栈帧待真机复核 |
+| route | select_stack, compact_waiter = 1, waiter_shift = 3 | 由本机 pselect/futex 栈帧与 5.4 rt_mutex_waiter 布局推导（见 3.5）；待真机 W1/W2 验证 |
 | fallback.to | none | 不启用回退，避免 W1 后走不确定分支 |
 | kernelsnitch.collisions | 4 | Sony 5.10 模板 |
 | kernelsnitch.mm_struct_sz | 928 (0x3a0) | `proc_caches_init()` 的 kmem_cache_create_usercopy 尺寸 immediate 0x3a0（=sizeof(mm_struct)+cpumask_size）；注意不是 sizeof(mm_struct) 本身 |
+
+
+### 3.5 rt_mutex_waiter 布局与 select_stack 栈位移（5.4 关键修正）
+
+**本机 waiter 布局（反汇编 `rt_mutex_adjust_prio_chain`，函数地址 0xffffffc01033812c）：**
+
+| 字段 | 偏移 | 证据 |
+|---|---:|---|
+| tree_entry (rb_node 24B) | 0x00 | rb 树操作 |
+| pi_tree_entry (rb_node 24B) | 0x18 | rb 树操作 |
+| task | 0x30 | `rt_mutex_adjust_prio_chain` 读取 waiter->task |
+| lock | 0x38 | `ldr x8,[x25,#0x38]` 与传入 lock 比较 |
+| prio | 0x40 | `ldr w9,[x25,#0x40]` 与 owner task->prio 比较 |
+| deadline | 0x48 | `ldr x9,[x25,#0x48]` 与 task deadline 比较 |
+
+**Aisupass select 路由的两支：**
+- `compact_waiter = 0`（non-compact）：按 6.6 布局写字段，task 在 0x50、lock 在 0x58、wake_state 在 0x60，**与 Y53s 5.4 不一致**。
+- `compact_waiter = 1`：按 6.1 布局写字段，tree/pi_tree 与 task@0x30、lock@0x38 相同；5.4 唯一偏差是 0x40 处的 u64 `(FAKE_WAITER_PRIO << 32) | 3` 在本机被读成 prio=3（wake_state/ww_ctx 字段在 5.4 不存在）。这是当前可用的最接近映射。
+
+**waiter_shift 推导（单位 long = 8B，P = pt_regs 地址）：**
+
+1. 入口帧：`el0_svc_handler` 0x10 + `el0_svc_common` 0x40 = 0x50。
+2. futex 路径留下的 stale waiter：`0x50 + __arm64_sys_futex(0xc0) + do_futex 帧(0x60) + (x29-0xc8) = P - 0x238`。
+   其中 `sub x2,x29,#0xc8` 是 do_futex 传给 `rt_mutex_wait_proxy_lock` 的 waiter 指针（设备反汇编 0xffffffc010399bb8）。
+3. pselect 路径的 stack_fds：`0x50 + __arm64_sys_pselect6(0x10) + __do_sys_pselect6(0x90) + core_sys_select 帧(0x1c0) - stack_fds 偏移(0x50) = P - 0x260`。
+   其中 `add x22, sp, #0x50` 把 `bits` 指向 stack_fds（设备反汇编 0xffffffc01051e924）。
+4. 两者相差 `0x28 = 5 long`。
+5. 路由 compact 字段表：word 2 表示 waiter+0x00；写入地址 = `stack_fds + 8*(waiter_shift + w->word)`，所以 waiter 基址 = `stack_fds + 0x10 + 8*waiter_shift`。令其等于 `stack_fds + 0x28` 得 **waiter_shift = 3**。
+6. 验证：w->word 2..11 映射到 global word 5..14（in/out/ex 共 5×3=15 个 long，全部用户可控）；ww_ctx 的 w12 映射到 global 15，kernel 的 result 区域 memset 为 0，5.4 不需要它。
+
+> 如果 Aisupass 后续版本改了 select 路由的字段表或 kernel 5.4 的实际栈帧（不同 ROM 补丁），此值需按同样方法重算。
 
 ## 4. 结构校验
 
@@ -105,7 +137,7 @@ app 的 `data_alias()` 源码（shipped lib 反汇编同样确认）先做 `imag
 
 1. **Aisupass 1.0.1 的 GhostLock 预检需要 ADB shell 通道**：`channel.uid == 2000` 且 `Seccomp: 0`；本机的 ADB 通道尚未配对/连接，需先在 Aisupass 中完成无线调试配对。没有这个通道，profile 匹配也无法 `ghost_lock_start`。
 2. **payload 5.4 兼容性未验证**：app 的 payload 常量按 5.10+ 写死（如 `SKB_DATA_DELTA=-0xe80`、`STRUCT_PAGE_*`、`TIF_SECCOMP_BIT=11`、select 栈布局、`PFA_NO_NEW_PRIVS_BIT=0` 等）。5.4 的 pselect/栈帧、struct page、sk_buff、SELinux cred 布局是否完全一致，需要真机 W1/W2/W3 日志才能下结论。
-3. **select_stack waiter_shift 需复核**：-2 来自 5.10 Sony；Y53s 是 5.4.210，若 W1 成功但 W2/W3 失败或直接重启，优先怀疑这个值和 `kernel_phys_load`。
+3. **select_stack 的 compact 分支与 5.4 waiter 布局**：route 已改为 compact_waiter=1、waiter_shift=3，使 tree/pi_tree/task/lock/deadline 落在 5.4 `rt_mutex_waiter` 的正确偏移；但 compact 分支在 0x40 写入 (prio<<32|3)，5.4 会把该处读成 prio=3（不是 140），且 5.4 没有 wake_state/ww_ctx。若 W1 成功但 W2/W3 失败或直接重启，优先怀疑这个 prio 偏差、`kernel_phys_load`、以及 payload 其余 5.10+ 常量。
 4. **kernel_phys_load 需 root 后 /proc/iomem 确认**：如果实际不是 0xA8000000，所有 direct-map 地址会整体偏移，W1 会写错地址导致内核 hang。`run_nova13.sh` 已加入 root 视角的 `/proc/iomem` 输出，跑完后拿结果复核并把该值改成实际物理基址。
 5. **W1 写 selinux_state.enforcing 后，8 字节写会覆盖 checkreqprot/initialized**：app 的 `payload_write_layout_accepts_page` 用“byte2（initialized）为奇数”保护，若 payload 版本或页面选择不同可能把 initialized 清零，导致 SID 查找崩溃。这是 app 内部逻辑，不在 profile 可调范围。
 
